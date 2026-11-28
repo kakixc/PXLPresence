@@ -4,6 +4,8 @@
 
 **[Скачать PXL Presence для Windows 11 x64](https://github.com/kakixc/PXLPresence/releases/download/v0.1.0-preview/PXL-Presence-Windows.zip)** · [Все релизы](https://github.com/kakixc/PXLPresence/releases)
 
+![Раздел «Клиенты» PXL Presence с подключениями Codex, Claude Code и Cursor](docs/pxl-presence-clients.jpg)
+
 ## Установка
 
 Распакуй архив целиком. Нужен Windows 11 x64 и .NET 10 Desktop Runtime. Из папки релиза запусти Install.ps1 в PowerShell. Программа установится для текущего пользователя в %LOCALAPPDATA%\PXL Presence\app, настройки и история будут в %LOCALAPPDATA%\PXL Presence\data.
@@ -41,3 +43,7 @@ Install.ps1 по умолчанию настраивает Codex. Для под�
 ## Сборка и проверка исходников
 
 Из папки с PXLPresence.csproj запусти dotnet build -c Release и dotnet publish -c Release --no-self-contained. Для сценариев с подменой транспорта запусти PXLPresence.exe --self-test с перенаправлением стандартного вывода.
+
+## Лицензия
+
+Код PXL Presence распространяется по [лицензии MIT](LICENSE). Уведомления о зависимостях приведены в [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
