@@ -2,6 +2,8 @@
 
 Локальное приложение и MCP для Windows 11. Статус берётся из Windows. AgentRing используется, когда нужен контакт с телефоном.
 
+**[Скачать PXL Presence для Windows 11 x64](https://github.com/kakixc/PXLPresence/releases/download/v0.1.0-preview/PXL-Presence-Windows.zip)** · [Все релизы](https://github.com/kakixc/PXLPresence/releases)
+
 ## Установка
 
 Распакуй архив целиком. Нужен Windows 11 x64 и .NET 10 Desktop Runtime. Из папки релиза запусти Install.ps1 в PowerShell. Программа установится для текущего пользователя в %LOCALAPPDATA%\PXL Presence\app, настройки и история будут в %LOCALAPPDATA%\PXL Presence\data.
