@@ -1,0 +1,15 @@
+/bin/
+/obj/
+/release/
+/packages/
+/.package-cache/
+/ExecPlan.md
+/.vs/
+*.user
+*.suo
+.env
+.env.*
+*.bak
+*.tmp
+**/settings.json
+**/history.json
