@@ -4,7 +4,7 @@
 
 **[Скачать PXL Presence для Windows 11 x64](https://github.com/kakixc/PXLPresence/releases/download/v0.1.0-preview/PXL-Presence-Windows.zip)** · [Все релизы](https://github.com/kakixc/PXLPresence/releases)
 
-![Раздел «Клиенты» PXL Presence с подключениями Codex, Claude Code и Cursor](docs/pxl-presence-clients.jpg)
+![Главный экран PXL Presence со статусом присутствия и переключателем «Не беспокоить»](docs/pxl-presence-main.png)
 
 ## Установка
 
@@ -21,6 +21,8 @@
 ## Claude Code и Cursor
 
 В уже установленном приложении открой «Клиенты», отметь нужные программы и нажми «Подключить выбранные». Список показывает существующие записи. Незаполненные галочки выбирают только новые подключения. Этот экран не удаляет клиентские настройки.
+
+![Раздел «Клиенты» PXL Presence с подключениями Codex, Claude Code и Cursor](docs/pxl-presence-clients.jpg)
 
 Install.ps1 по умолчанию настраивает Codex. Для подключения других клиентов запусти .\Install.ps1 -ClaudeCode -Cursor или передай только нужный параметр. Для Claude Code используется регистрация MCP в пользовательской области через его CLI. Для Cursor создаётся или дополняется глобальный .cursor/mcp.json. Существующая запись PXL Presence сохраняется. Установщик делает резервную копию перед изменением существующего файла Cursor.
 
