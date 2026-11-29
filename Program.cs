@@ -241,7 +241,7 @@ static partial class Mcp
                     object? value = method switch
                     {
                         "initialize" => new { protocolVersion = Version(args.Text("protocolVersion")),
-                            capabilities = new { tools = new { } }, serverInfo = new { name = "pxl_presence", version = "0.1.1" },
+                            capabilities = new { tools = new { } }, serverInfo = new { name = "pxl_presence", version = "0.1.2" },
                             instructions = "Use ask_user only for a blocking decision and notify for an important update. Reuse the same request ID and parameters to retrieve a late answer without resending. For use_chat, ask in the current chat. An unlinked_reply is phone text with no explicit link to the question; show it to the user or ask for confirmation if its meaning is unclear. Silence and unclear replies are not approval. Use force_call only at the user's direct request." },
                         "ping" => new { },
                         "tools/list" => new { tools = Tools },

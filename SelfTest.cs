@@ -101,6 +101,9 @@ static class SelfTest
             transport.Response = new(true, "call-3", null, "Пользователь: да, продолжай", 12, "end_call");
             current = current with { Status = Status.Away, Locked = true };
             Check((await router.Run("ask_user", request with { Id = "away-auto" }, token)).Channel == "agentring_call", "automatic escalation when locked");
+            Check(transport.LastContext is { } callContext && callContext.Contains("Сразу скажи главное") &&
+                callContext.Contains("завершай звонок после ясного ответа") && !callContext.Contains("через 10 мин"),
+                "voice prompt ends when resolved instead of suggesting the monthly budget");
             transport.FailCall = true;
             var unstable = forced with { Id = "network" };
             Check((await router.Run("force_call", unstable, token)).Status == "delivery_unknown", "ambiguous network error");
@@ -127,6 +130,7 @@ static class SelfTest
         public bool Available => true;
         public int Sent, Calls, ConcurrentCalls, MaximumConcurrent;
         public string? LastLink;
+        public string? LastContext;
         public bool FailCall;
         public Func<IReadOnlyList<Reply>> Next = () => [];
         public CallResult Response = new(false, null, null, null, 0, null);
@@ -142,6 +146,7 @@ static class SelfTest
 
         public async Task<CallResult> Call(string reason, string context, CancellationToken ct)
         {
+            LastContext = context;
             Calls++;
             ConcurrentCalls++;
             MaximumConcurrent = Math.Max(MaximumConcurrent, ConcurrentCalls);
