@@ -19,6 +19,7 @@ sealed class Tray : IDisposable
     readonly SessionWindow session;
     readonly Monitor monitor;
     readonly PipeServer server;
+    readonly CancellationTokenSource replyRecovery = new();
     readonly AgentRing channel = new();
     volatile Settings settings;
     volatile Presence current = new(Status.Unknown, "Ожидание данных Windows", null, null, null, false, false, "none");
@@ -38,6 +39,7 @@ sealed class Tray : IDisposable
         var router = new Router(store, channel, () => current, () => settings);
         server = new((name, args, ct) => Mcp.Dispatch(name, args, router, () => current, ct));
         server.Start();
+        _ = Task.Run(() => router.RecoverReplies(replyRecovery.Token));
 
         var modes = new ToolStripMenuItem("Выбрать статус");
         modes.DropDownItems.Add("Автоматически", null, (_, _) => SetManual(null));
@@ -202,6 +204,7 @@ sealed class Tray : IDisposable
         SystemEvents.UserPreferenceChanged -= PreferenceChanged;
         window?.Dispose();
 
+        replyRecovery.Cancel();
         server.Dispose();
         monitor.Dispose();
         session.Dispose();

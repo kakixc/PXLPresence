@@ -81,7 +81,7 @@ static class Program
 
 record PipeRequest(string Name, JsonElement Arguments);
 
-sealed class PipeServer(Func<string, JsonElement, CancellationToken, Task<object>> handle) : IDisposable
+sealed class PipeServer(Func<string, JsonElement, CancellationToken, Task<object>> handle, string? pipeName = null) : IDisposable
 {
     readonly CancellationTokenSource stop = new();
     readonly SemaphoreSlim slots = new(65);
@@ -98,7 +98,7 @@ sealed class PipeServer(Func<string, JsonElement, CancellationToken, Task<object
                 await slots.WaitAsync(ct);
                 try
                 {
-                    pipe = new(Program.Pipe, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
+                    pipe = new(pipeName ?? Program.Pipe, PipeDirection.InOut, NamedPipeServerStream.MaxAllowedServerInstances,
                         PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                     await pipe.WaitForConnectionAsync(ct);
                     _ = Serve(pipe, ct);
@@ -154,7 +154,7 @@ static partial class Mcp
     [
         new { name = "get_presence", description = "Локальный статус Windows и причина. Для диагностики.", inputSchema = new { type = "object", additionalProperties = false } },
         Tool("notify", "Важное уведомление. При use_chat напиши в обычном чате."),
-        Tool("ask_user", "Запрос решения по блокирующему вопросу. MCP сам выбирает канал, ждёт ответ и применяет правила звонка. При use_chat задай вопрос в чате."),
+        Tool("ask_user", "Запрос решения по блокирующему вопросу. При use_chat задай вопрос в чате. unlinked_reply возвращает текст с телефона без явной привязки: уточни в чате, если связь с вопросом неясна. Повтори вызов с теми же параметрами и ID для позднего ответа."),
         Tool("force_call", "Позвонить через AgentRing по прямой просьбе пользователя. Действуют DND, бюджет и защита от повторов.")
     ];
 
@@ -241,8 +241,8 @@ static partial class Mcp
                     object? value = method switch
                     {
                         "initialize" => new { protocolVersion = Version(args.Text("protocolVersion")),
-                            capabilities = new { tools = new { } }, serverInfo = new { name = "pxl_presence", version = "1.0.0" },
-                            instructions = "Use ask_user only for a blocking decision and notify for an important update. Pass a distinct request ID and reuse it when checking the same request. PXL Presence selects the channel. For use_chat, ask in the current chat. Silence and unclear replies are not approval. Use force_call only at the user's direct request." },
+                            capabilities = new { tools = new { } }, serverInfo = new { name = "pxl_presence", version = "0.1.1" },
+                            instructions = "Use ask_user only for a blocking decision and notify for an important update. Reuse the same request ID and parameters to retrieve a late answer without resending. For use_chat, ask in the current chat. An unlinked_reply is phone text with no explicit link to the question; show it to the user or ask for confirmation if its meaning is unclear. Silence and unclear replies are not approval. Use force_call only at the user's direct request." },
                         "ping" => new { },
                         "tools/list" => new { tools = Tools },
                         "tools/call" => await Bridge(args.Text("name") ?? "", args.Prop("arguments"), ct.Token),
@@ -271,21 +271,23 @@ static partial class Mcp
     static string Version(string? requested) => requested is "2024-11-05" or "2025-03-26" or "2025-06-18" or "2025-11-25"
         ? requested : "2025-11-25";
 
-    static async Task<object> Bridge(string name, JsonElement args, CancellationToken ct)
+    internal static async Task<object> Bridge(string name, JsonElement args, CancellationToken ct, string? pipeName = null)
     {
         string response;
+        bool mayHaveReachedTray = false;
         try
         {
             if (args.ValueKind == JsonValueKind.Undefined) args = JsonSerializer.SerializeToElement(new { });
-            using var pipe = new NamedPipeClientStream(".", Program.Pipe, PipeDirection.InOut, PipeOptions.Asynchronous);
-            try { await pipe.ConnectAsync(250, ct); }
-            catch (TimeoutException)
+            using var pipe = new NamedPipeClientStream(".", pipeName ?? Program.Pipe, PipeDirection.InOut, PipeOptions.Asynchronous);
+            try { await pipe.ConnectAsync(pipeName is null ? 250 : 4000, ct); }
+            catch (TimeoutException) when (pipeName is null)
             {
                 using var process = Process.Start(new ProcessStartInfo(Environment.ProcessPath!, "--tray") { UseShellExecute = false, CreateNoWindow = true });
                 await pipe.ConnectAsync(4000, ct);
             }
             using var reader = new StreamReader(pipe, Encoding.UTF8);
             await using var writer = new StreamWriter(pipe, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
+            mayHaveReachedTray = true;
             await writer.WriteLineAsync(Json.Write(new PipeRequest(name, args)));
             response = await reader.ReadLineAsync(ct) ?? throw new IOException();
         }
@@ -293,7 +295,9 @@ static partial class Mcp
         {
             response = name == "get_presence"
                 ? Json.Write(new { status = "Unknown", reason = "Приложение в трее недоступно" })
-                : Json.Write(new Outcome("use_chat", Detail: "Приложение в трее недоступно"));
+                : mayHaveReachedTray
+                    ? Json.Write(new Outcome("delivery_unknown", Detail: "Связь потеряна после передачи запроса. Повтори вызов с тем же ID и параметрами."))
+                    : Json.Write(new Outcome("use_chat", Detail: "Приложение в трее недоступно"));
         }
         using var doc = JsonDocument.Parse(response);
         return new { content = new[] { new { type = "text", text = response } }, structuredContent = doc.RootElement.Clone() };

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Pxl;
 
@@ -14,7 +15,14 @@ record Outcome(string Status, string? Channel = null, string? Text = null, strin
 record Ticket(string Id, string Hash, DateTimeOffset Created, DateTimeOffset Deadline,
     string? Message = null, bool SendReserved = false, bool CallReserved = false, bool CallStarted = false,
     string? Call = null, string? Fallback = null, string? Reply = null, Outcome? Result = null,
-    string? BudgetMonth = null, int ChargedSeconds = 0, DateTimeOffset? MessageAt = null);
+    string? BudgetMonth = null, int ChargedSeconds = 0, DateTimeOffset? MessageAt = null,
+    string? Kind = null, bool ReplyUnlinked = false, DateTimeOffset? ReplyAt = null)
+{
+    [JsonIgnore] public bool ExpectsReply => Kind != "notify" && Result?.Status != "sent";
+    [JsonIgnore] public bool HasMessage => Message is not null || Fallback is not null;
+    [JsonIgnore] public bool NeedsReply => ExpectsReply && Reply is null && (HasMessage || Call is not null) && Result?.Status != "answered";
+    public bool Owns(string id) => Message == id || Fallback == id || Call == id;
+}
 
 record HistoryItem(DateTimeOffset Time, string Type, string Detail);
 record Book(List<Ticket> Tickets, List<HistoryItem> History);
@@ -41,7 +49,8 @@ sealed class Store(string folder)
         {
             var book = Read();
             var previous = book.Tickets.Find(t => t.Id == ticket.Id);
-            var merged = ticket with { Reply = ticket.Reply ?? previous?.Reply };
+            var merged = previous?.Reply is not null ? ticket with
+            { Reply = previous.Reply, ReplyUnlinked = previous.ReplyUnlinked, ReplyAt = previous.ReplyAt } : ticket;
             var tickets = book.Tickets.Where(t => t.Id != ticket.Id).ToList();
             tickets.Add(merged);
             Replace(new(tickets, book.History));
@@ -55,9 +64,51 @@ sealed class Store(string folder)
         lock (gate)
         {
             var book = Read();
-            var match = book.Tickets.Find(t => t.Reply == null &&
-                (t.Message == reply.ReplyTo || t.Call == reply.ReplyTo || t.Fallback == reply.ReplyTo));
-            if (match is not null) Save(match with { Reply = reply.Text });
+            var match = book.Tickets.Find(t => t.NeedsReply && t.Owns(reply.ReplyTo));
+            if (match is not null) Replace(new(book.Tickets.Select(t => t.Id == match.Id
+                ? t with { Reply = reply.Text, ReplyAt = DateTimeOffset.UtcNow } : t).ToList(), book.History));
+        }
+    }
+
+    public List<Ticket> PendingReplies(DateTimeOffset since)
+    {
+        lock (gate) return Read().Tickets.Where(t => t.NeedsReply && t.Deadline >= since).ToList();
+    }
+
+    public void LinkHistory(string anchor, IReadOnlyList<RingMessage> messages)
+    {
+        lock (gate)
+        {
+            var book = Read();
+            var updated = book.Tickets.ToList();
+            string lastAgent = anchor;
+            bool changed = false;
+            foreach (var message in messages)
+            {
+                if (message.From == "agent") lastAgent = message.Id;
+                if (message.From != "user" || string.IsNullOrWhiteSpace(message.Text)) continue;
+
+                bool unlinked = string.IsNullOrEmpty(message.ReplyTo);
+                int match;
+                if (unlinked)
+                {
+                    // Use the conversation as it stood when the user sent the message. A later result
+                    // must not make an originally ambiguous reply safe to assign to another ticket.
+                    var candidates = updated.Where(t => t.ExpectsReply && t.HasMessage &&
+                        t.Created <= message.At && t.Deadline >= message.At && (t.ReplyAt is null || t.ReplyAt >= message.At)).ToList();
+                    if (candidates.Count != 1 || !candidates[0].Owns(lastAgent)) continue;
+                    match = updated.FindIndex(t => t.Id == candidates[0].Id && t.NeedsReply);
+                }
+                else
+                {
+                    match = updated.FindIndex(t => t.ExpectsReply && t.Owns(message.ReplyTo!) &&
+                        (t.NeedsReply || t.ReplyUnlinked));
+                }
+                if (match < 0) continue;
+                updated[match] = updated[match] with { Reply = message.Text, ReplyUnlinked = unlinked, ReplyAt = message.At };
+                changed = true;
+            }
+            if (changed) Replace(new(updated, book.History));
         }
     }
 
@@ -99,6 +150,7 @@ sealed class Store(string folder)
 
 sealed class Router(Store store, IContactChannel channel, Func<Presence> presence, Func<Settings> settings)
 {
+    static readonly TimeSpan LateWindow = TimeSpan.FromHours(24);
     readonly ConcurrentDictionary<string, byte> running = new();
     readonly SemaphoreSlim calls = new(1);
     readonly SemaphoreSlim replyGate = new(1);
@@ -116,6 +168,24 @@ sealed class Router(Store store, IContactChannel channel, Func<Presence> presenc
         finally { running.TryRemove(id, out _); }
     }
 
+    public async Task RecoverReplies(CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30));
+        try
+        {
+            do
+            {
+                try
+                {
+                    if (channel.Available && store.PendingReplies(DateTimeOffset.UtcNow - LateWindow).Count > 0)
+                        await Pull(token);
+                }
+                catch (Exception ex) when (ex is RingException or IOException or JsonException or UnauthorizedAccessException) { }
+            } while (await timer.WaitForNextTickAsync(token));
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+
     static string Hash(string mode, Request r) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Json.Write(new { mode, r.Text, r.Reason, r.Priority, r.Blocking }))));
 
@@ -124,9 +194,21 @@ sealed class Router(Store store, IContactChannel channel, Func<Presence> presenc
         var stored = store.Find(request.Id);
         if (stored?.Hash != null && stored.Hash != Hash(mode, request))
             return new("id_conflict", Detail: "ID уже используется для другого обращения");
-        if (stored?.Reply is string previousText)
-            return new("answered", "agentring_text", previousText);
-        if (stored?.Result is not null) return stored.Result;
+        if (stored?.Reply is not null) return ReplyOutcome(stored);
+        if (stored?.Result is not null)
+        {
+            if (stored.NeedsReply && channel.Available)
+            {
+                await CheckLastReply(stored, token);
+                var refreshed = store.Find(stored.Id);
+                if (refreshed?.Reply is not null) return ReplyOutcome(refreshed);
+            }
+            return stored.Result;
+        }
+        if (stored is { SendReserved: true, HasMessage: false })
+            return Finish(stored, new("delivery_unknown", "agentring_text"));
+        if (stored is { CallStarted: true, HasMessage: false })
+            return Finish(stored, new("delivery_unknown", "agentring_call", Detail: "Исход прежней попытки звонка неизвестен"));
 
         var config = settings();
         var current = presence();
@@ -134,26 +216,28 @@ sealed class Router(Store store, IContactChannel channel, Func<Presence> presenc
         if (mode == "notify" && !config.ImportantTexts) return new("use_chat");
         if (stored is null && !UsePhone(current.Status, request.Important, mode))
             return new("use_chat");
-        if (current.Status == Status.DND) return new("use_chat", Detail: "Включён DND");
-        if (!channel.Available) return new("use_chat", Detail: "Ключ AgentRing не настроен");
+        if (stored?.HasMessage != true && current.Status == Status.DND) return new("use_chat", Detail: "Включён DND");
+        if (!channel.Available) return stored?.HasMessage == true
+            ? new("channel_error", "agentring_text", Detail: "Вопрос уже отправлен. Ключ AgentRing недоступен для проверки ответа")
+            : new("use_chat", Detail: "Ключ AgentRing не настроен");
 
         var now = DateTimeOffset.UtcNow;
-        var ticket = stored ?? store.Save(new(request.Id, Hash(mode, request), now, now.AddSeconds(config.TimeoutSeconds)));
-        if (ticket.Deadline <= now) return Finish(ticket, new("timeout"));
-        if (ticket.CallStarted) return Finish(ticket, new("delivery_unknown", "agentring_call", Detail: "Исход прежней попытки звонка неизвестен"));
+        var ticket = stored ?? store.Save(new(request.Id, Hash(mode, request), now, now.AddSeconds(config.TimeoutSeconds), Kind: mode));
+        if (ticket.Deadline <= now) return await Timeout(ticket, token);
+        if (ticket.CallStarted && (forced || !ticket.HasMessage))
+            return Finish(ticket, new("delivery_unknown", "agentring_call", Detail: "Исход прежней попытки звонка неизвестен"));
         using var operation = CancellationTokenSource.CreateLinkedTokenSource(token);
         operation.CancelAfter(ticket.Deadline - now);
         var ct = operation.Token;
         try
         {
             if (forced) return await PlaceCall(ticket, request, forced: true, ct) ?? new("use_chat");
-            if (ticket.Message is null && ticket.SendReserved)
-                return Finish(ticket, new("delivery_unknown", "agentring_text"));
             if (ticket.Message is null)
             {
                 await replyGate.WaitAsync(ct);
                 try
                 {
+                    if (!UsePhone(presence().Status, request.Important, mode)) return Finish(ticket, new("use_chat"));
                     ticket = store.Save(ticket with { SendReserved = true });
                     var message = await channel.Send(Message(request), null, ct);
                     ticket = store.Save(ticket with { Message = message, MessageAt = DateTimeOffset.UtcNow });
@@ -166,25 +250,27 @@ sealed class Router(Store store, IContactChannel channel, Func<Presence> presenc
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
-                if (presence().Status is Status.Active or Status.DND)
-                    return Finish(ticket, new("use_chat", Detail: "Ответ можно получить в чате Codex"));
                 if (!await TryPull(ct))
                 {
                     await Task.Delay(TimeSpan.FromSeconds(6), ct);
                     continue;
                 }
                 ticket = store.Find(ticket.Id)!;
-                if (ticket.Reply is not null) return Finish(ticket, new("answered", "agentring_text", ticket.Reply));
-                if (presence().Status is Status.Active or Status.DND)
-                    return Finish(ticket, new("use_chat", Detail: "Ответ можно получить в чате Codex"));
+                if (ticket.Reply is not null) return Finish(ticket, ReplyOutcome(ticket));
 
                 var after = ticket.MessageAt ?? ticket.Created;
                 if (!ticket.CallReserved && DateTimeOffset.UtcNow >= after.AddSeconds(settings().RingAfterSeconds) &&
                     CanAutoCall(request))
                 {
-                    var outcome = await PlaceCall(ticket, request, forced: false, ct);
-                    if (outcome is not null && outcome.Status is not ("waiting" or "budget_exhausted"))
-                        return outcome;
+                    try
+                    {
+                        var outcome = await PlaceCall(ticket, request, forced: false, ct);
+                        if (outcome is not null && outcome.Status is not ("waiting" or "budget_exhausted")) return outcome;
+                    }
+                    catch (RingException ex) when (!ct.IsCancellationRequested)
+                    {
+                        store.Log("Звонок", ex.Message);
+                    }
                     ticket = store.Find(ticket.Id)!;
                 }
                 await Task.Delay(TimeSpan.FromSeconds(2), ct);
@@ -192,15 +278,31 @@ sealed class Router(Store store, IContactChannel channel, Func<Presence> presenc
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
-            return Finish(store.Find(ticket.Id) ?? ticket, new("timeout"));
+            return await Timeout(store.Find(ticket.Id) ?? ticket, token);
         }
         catch (RingException ex)
         {
             var currentTicket = store.Find(ticket.Id) ?? ticket;
+            if (ct.IsCancellationRequested && !token.IsCancellationRequested && currentTicket.HasMessage)
+                return await Timeout(currentTicket, token);
             store.Log("Связь", ex.Message);
             return Finish(currentTicket, new(ex.Uncertain ? "delivery_unknown" : "channel_error",
                 currentTicket.CallStarted ? "agentring_call" : "agentring_text", Detail: ex.Message));
         }
+    }
+
+    async Task<Outcome> Timeout(Ticket ticket, CancellationToken token)
+    {
+        if (ticket.NeedsReply) await CheckLastReply(ticket, token);
+        return Finish(store.Find(ticket.Id) ?? ticket, new("timeout", ticket.HasMessage ? "agentring_text" : null));
+    }
+
+    async Task CheckLastReply(Ticket ticket, CancellationToken token)
+    {
+        using var grace = CancellationTokenSource.CreateLinkedTokenSource(token);
+        grace.CancelAfter(TimeSpan.FromSeconds(4));
+        try { await Pull(grace.Token, fresh: true, include: ticket); }
+        catch (Exception ex) when (ex is RingException || (ex is OperationCanceledException && grace.IsCancellationRequested && !token.IsCancellationRequested)) { }
     }
 
     public static bool UsePhone(Status status, bool important, string mode) => mode == "force_call"
@@ -227,9 +329,9 @@ sealed class Router(Store store, IContactChannel channel, Func<Presence> presenc
         {
             if (!forced && !await TryPull(ct, fresh: true)) return null;
             ticket = store.Find(ticket.Id)!;
-            if (ticket.Reply is not null)
-                return Finish(ticket, new("answered", "agentring_text", ticket.Reply));
-            if (presence().Status == Status.DND) return Finish(ticket, new("use_chat", Detail: "Включён DND"));
+            if (ticket.Reply is not null) return Finish(ticket, ReplyOutcome(ticket));
+            if (presence().Status == Status.DND)
+                return forced ? Finish(ticket, new("use_chat", Detail: "Включён DND")) : null;
             if (!forced && !CanAutoCall(request)) return null;
             if (ticket.CallReserved) return Finish(ticket, new("already_attempted", "agentring_call"));
             var month = Month();
@@ -264,6 +366,9 @@ sealed class Router(Store store, IContactChannel channel, Func<Presence> presenc
             try { ReplayRecent(); }
             finally { replyGate.Release(); }
             store.Log("Звонок", result.Answered ? $"Разговор завершён, {result.Seconds} с" : "Звонок пропущен или отклонён");
+            if (!result.Answered && ticket.NeedsReply) await CheckLastReply(ticket, ct);
+            ticket = store.Find(ticket.Id)!;
+            if (ticket.Reply is not null) return Finish(ticket, ReplyOutcome(ticket));
             if (result.Answered && !string.IsNullOrWhiteSpace(result.Transcript))
                 return Finish(ticket, new("answered", "agentring_call", result.Transcript, "Расшифровка. Учитывай только явный ответ пользователя"));
             if (!result.Answered && result.FallbackId is null && presence().Status != Status.DND)
@@ -283,13 +388,23 @@ sealed class Router(Store store, IContactChannel channel, Func<Presence> presenc
         finally { calls.Release(); }
     }
 
-    async Task Pull(CancellationToken ct, bool fresh = false)
+    async Task Pull(CancellationToken ct, bool fresh = false, Ticket? include = null)
     {
         await replyGate.WaitAsync(ct);
         try
         {
             if (!fresh && DateTimeOffset.UtcNow < nextPoll) return;
             nextPoll = DateTimeOffset.UtcNow.AddSeconds(6);
+            if (channel is IReplyHistory history)
+            {
+                var pending = store.PendingReplies(DateTimeOffset.UtcNow - LateWindow);
+                if (include?.NeedsReply == true && !pending.Any(t => t.Id == include.Id)) pending.Add(include);
+                var first = pending.SelectMany(t => new[] { t.Message, t.Fallback }).Where(id => id is not null)
+                    .Order(StringComparer.Ordinal).FirstOrDefault();
+                if (first is not null)
+                    store.LinkHistory(first, await history.ReadAfter(first, ct));
+                return;
+            }
             var replies = await channel.ReadReplies(ct);
             recent.AddRange(replies.Where(x => x.ReplyTo.Length > 0).Select(x => (x, DateTimeOffset.UtcNow)));
             ReplayRecent();
@@ -316,9 +431,14 @@ sealed class Router(Store store, IContactChannel channel, Func<Presence> presenc
 
     Outcome Finish(Ticket ticket, Outcome outcome)
     {
-        store.Save(ticket with { Result = outcome });
-        return outcome;
+        var saved = store.Save(ticket with { Result = outcome });
+        return saved.Reply is not null ? ReplyOutcome(saved) : outcome;
     }
+
+    static Outcome ReplyOutcome(Ticket ticket) => ticket.ReplyUnlinked
+        ? new("unlinked_reply", "agentring_text", ticket.Reply,
+            "Ответ пришёл без привязки к сообщению при одном ожидающем вопросе. Учитывай его только если текст явно относится к этому вопросу. Неясный ответ не даёт согласия.")
+        : new("answered", "agentring_text", ticket.Reply);
 
     static string Message(Request r) => Limit(r.Reason.Length == 0 ? r.Text : $"{r.Reason}\n\n{r.Text}", 4000);
     static string Limit(string value, int max) => value.Length <= max ? value : value[..max];

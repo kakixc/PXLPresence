@@ -105,12 +105,13 @@ static class SelfTest
             var unstable = forced with { Id = "network" };
             Check((await router.Run("force_call", unstable, token)).Status == "delivery_unknown", "ambiguous network error");
             Check((await router.Run("force_call", unstable, token)).Status == "delivery_unknown" && transport.Calls == 6, "ambiguous call isn't retried");
+            await ReplyIntegration.Run(Path.Combine(folder, "reply-integration"), Check);
             await output.WriteLineAsync($"{assertions} scenarios passed.");
             return 0;
         }
         catch (Exception ex)
         {
-            await output.WriteLineAsync($"FAIL after {assertions}: {ex.Message}");
+            await output.WriteLineAsync($"FAIL after {assertions}: {ex}");
             return 1;
         }
 

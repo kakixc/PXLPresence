@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace Pxl;
 
@@ -25,6 +26,7 @@ static class Json
 }
 
 record Reply(string ReplyTo, string Text);
+record RingMessage(string Id, string From, string? ReplyTo, string Text, DateTimeOffset At);
 record CallResult(bool Answered, string? Id, string? FallbackId, string? Transcript, int Seconds, string? EndReason);
 
 interface IContactChannel
@@ -35,17 +37,26 @@ interface IContactChannel
     Task<CallResult> Call(string reason, string context, CancellationToken ct);
 }
 
+interface IReplyHistory
+{
+    Task<IReadOnlyList<RingMessage>> ReadAfter(string anchor, CancellationToken ct);
+}
+
 sealed class RingException(string message, bool uncertain = false) : Exception(message)
 {
     public bool Uncertain { get; } = uncertain;
 }
 
-sealed class AgentRing : IContactChannel
+sealed class AgentRing(HttpClient http, Func<string?> readCredential) : IContactChannel, IReplyHistory
 {
     static readonly Uri Endpoint = new("https://agentring.io/mcp");
     static readonly HttpClient Http = new(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan };
+    string? relayPath, relayKey;
+    DateTimeOffset relayRefresh;
 
-    public bool Available => Credentials.Read() is not null;
+    public AgentRing() : this(Http, Credentials.Read) { }
+
+    public bool Available => readCredential() is not null;
 
     public async Task<string> Send(string text, string? replyTo, CancellationToken ct)
     {
@@ -72,6 +83,57 @@ sealed class AgentRing : IContactChannel
             .ToArray();
     }
 
+    public async Task<IReadOnlyList<RingMessage>> ReadAfter(string anchor, CancellationToken ct)
+    {
+        var key = readCredential() ?? throw new RingException("Ключ AgentRing не настроен");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(12));
+        ct = timeout.Token;
+        try
+        {
+            if (relayPath is null || relayKey != key || relayRefresh <= DateTimeOffset.UtcNow)
+            {
+                var status = await Tool("status", new { }, ct);
+                if (!Uri.TryCreate(status.Text("relay"), UriKind.Absolute, out var reported) ||
+                    !Regex.IsMatch(reported.AbsolutePath, @"^/t/tnt_[0-9A-HJKMNP-TV-Z]{26}/?$"))
+                    throw new RingException("AgentRing не сообщил путь облачной истории");
+                // The MCP may report an internal relay host. Credentials only go to the configured public origin.
+                relayPath = reported.AbsolutePath.TrimEnd('/');
+                relayKey = key;
+                relayRefresh = DateTimeOffset.UtcNow.AddMinutes(10);
+            }
+
+            var messages = new List<RingMessage>();
+            while (true)
+            {
+                var uri = new Uri(Endpoint, $"{relayPath}/v1/messages?after={Uri.EscapeDataString(anchor)}&limit=100");
+                using var request = new HttpRequestMessage(HttpMethod.Get, uri);
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+                using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+                if (!response.IsSuccessStatusCode) throw new RingException($"История AgentRing HTTP {(int)response.StatusCode}");
+                await using var stream = await response.Content.ReadAsStreamAsync(ct);
+                using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+                var page = doc.RootElement.Prop("messages");
+                if (page.ValueKind != JsonValueKind.Array) throw new RingException("Неожиданный формат истории AgentRing");
+                var next = anchor;
+                foreach (var item in page.EnumerateArray())
+                {
+                    var id = item.Text("msg_id");
+                    var timestamp = item.Prop("created_at");
+                    if (id is null || string.CompareOrdinal(id, next) <= 0 || timestamp.ValueKind != JsonValueKind.Number || !timestamp.TryGetInt64(out var ms))
+                        throw new RingException("AgentRing вернул неверный порядок сообщений");
+                    next = id;
+                    messages.Add(new(id, item.Text("from") ?? "", item.Text("reply_to"), item.Text("text") ?? "", DateTimeOffset.FromUnixTimeMilliseconds(ms)));
+                }
+                if (!doc.RootElement.True("has_more")) return messages;
+                if (next == anchor) throw new RingException("AgentRing не продвинул курсор истории");
+                anchor = next;
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException or JsonException or ArgumentOutOfRangeException)
+        { throw new RingException("Не удалось прочитать историю AgentRing"); }
+    }
+
     public async Task<CallResult> Call(string reason, string context, CancellationToken ct)
     {
         var result = await Tool("call", new { reason, context, caller_name = "PXL Presence" }, ct);
@@ -81,7 +143,8 @@ sealed class AgentRing : IContactChannel
         string? transcript = audio.ValueKind switch
         {
             JsonValueKind.String => audio.GetString(),
-            JsonValueKind.Array when audio.GetArrayLength() > 0 => audio.GetRawText(),
+            JsonValueKind.Array when audio.EnumerateArray().Any(turn => turn.Text("who") == "user" &&
+                !string.IsNullOrWhiteSpace(turn.Text("text"))) => audio.GetRawText(),
             _ => null
         };
         var duration = result.Prop("duration_s");
@@ -90,9 +153,9 @@ sealed class AgentRing : IContactChannel
             result.Text("end_reason"));
     }
 
-    static async Task<JsonElement> Tool(string name, object args, CancellationToken ct)
+    async Task<JsonElement> Tool(string name, object args, CancellationToken ct)
     {
-        var credential = Credentials.Read() ?? throw new RingException("Ключ AgentRing не настроен");
+        var credential = readCredential() ?? throw new RingException("Ключ AgentRing не настроен");
         bool dispatched = false;
         try
         {
@@ -132,7 +195,7 @@ sealed class AgentRing : IContactChannel
         }
     }
 
-    static async Task<(JsonElement Payload, string? Session)> Rpc(object payload, string key, string? version,
+    async Task<(JsonElement Payload, string? Session)> Rpc(object payload, string key, string? version,
         string? session, int? id, CancellationToken token)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint);
@@ -141,7 +204,7 @@ sealed class AgentRing : IContactChannel
         if (version is not null) request.Headers.TryAddWithoutValidation("MCP-Protocol-Version", version);
         if (session is not null) request.Headers.TryAddWithoutValidation("Mcp-Session-Id", session);
         request.Content = new StringContent(Json.Write(payload), Encoding.UTF8, "application/json");
-        using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
         if (!response.IsSuccessStatusCode)
             throw new RingException($"AgentRing HTTP {(int)response.StatusCode}", id == 2 && (int)response.StatusCode >= 500);
         var serverSession = response.Headers.TryGetValues("Mcp-Session-Id", out var values) ? values.FirstOrDefault() : null;
